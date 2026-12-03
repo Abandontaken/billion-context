@@ -18,7 +18,7 @@ import { contextFromRegistry, loadRegistry, peekRegistryContext, peekRegistryOut
 import { fetchWithTimeout, upstreamTimeoutMs } from "./fetch-util.js";
 import { getUpstreamConnectionStatus, resolveProxy, resolveProxyDecision, proxyDispatcher, type UpstreamProxyDecision } from "./upstream-proxy.js";
 import { buildProxyFailureResponse, isExpectedFailFast, type SkippedProxyInfo } from "./upstream-fail.js";
-import { hostIdForLog, maskHostPortForLog, setMaskHostsEnabled, maskUrlForLog, maskUrlsInText } from "./log-mask.js";
+import { hostIdForLog, maskHostPortForLog, setMaskHostsEnabled, maskUrlForDiagnostics, maskUrlForLog, maskUrlsInText } from "./log-mask.js";
 import { subagentPromptTask } from "./session-title.js";
 // Protocol codecs + the historical-image strip primitive live in the kernel now
 // (single source of truth shared with the omp/pi adapters): import from
@@ -837,6 +837,13 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
             // or a stale append seq -> hard 400 + x-bili-env-fault. The
             // client's recovery is to re-send cmd=create (full branch).
             if (err instanceof EnvelopeRejectError) {
+                // The 400 body goes to the client only — without this line a
+                // drifting client (malformed / gate-off / wrong-lane) leaves
+                // zero trace in the server log, which is unobservable from
+                // the upstream recorder (the field is stripped before the
+                // model). reanchor/replay already warn in envelope.ts; this
+                // is the single funnel for the rest (gate 2026-12-02, #8117).
+                loggerLog("warn", `[envelope][${err.sessionId}] 400 ${err.message}`);
                 if (!res.headersSent) {
                     res.writeHead(400, { "content-type": "application/json", [ENV_FAULT_HEADER]: err.fault });
                     res.end(JSON.stringify({ error: { message: err.message, type: err.fault } }));
@@ -3308,7 +3315,12 @@ function logUpstreamProxyDecision(opts: ProxyOptions, upstreamUrl: string | unde
     const key = `${host}|${decision.proxy ?? ""}|${decision.source}`;
     if (loggedUpstreamProxyDecisions.has(key)) return;
     loggedUpstreamProxyDecisions.add(key);
-    const via = decision.proxy ? `via ${maskUrlForLog(decision.proxy)}` : "direct";
+    // #8173: the PROXY half of this line uses the diagnostics masker, which
+    // keeps loopback addresses verbatim — the skipped-proxy hint (#2809) names
+    // the same loopback proxy, and the operator must be able to match the two
+    // lines to see "auto-detected 127.0.0.1:7897 but direct was chosen".
+    // Non-loopback proxies stay masked exactly as before.
+    const via = decision.proxy ? `via ${maskUrlForDiagnostics(decision.proxy)}` : "direct";
     logMsg(opts, "info", `[upstream-proxy] ${maskHostPortForLog(host)} ${via} (source=${decision.source})`);
 }
 
