@@ -49,6 +49,7 @@ function onSessionResolveEvent(rawId: string, r: SessionOrderResolution): void {
 import { prefixAffinity, describeResumeMiss, type AnonymousAffinity } from "../prefix-affinity.js";
 import { buildAnonymousProvenance, type AnonymousProvenance } from "../anon-provenance.js";
 import { maybeAdoptForkBlocks, maybeAdoptResume, maybeAdoptDerivedFork } from "../fork-adoption.js";
+import { maybeAdoptLegacyForkLane } from "../legacy-fork-adopt.js";
 import { executeThreadsReforge, threadsBetaToDecline } from "./threads-lane.js";
 import { resetThreadTailTracking } from "./thread-tracking.js";
 import { resolveClaudeTranscriptLineage } from "../claude-transcript-lineage.js";
@@ -2059,6 +2060,13 @@ async function handleRequest(
         // #4942: async seam — on network storage backends a memory miss must
         // be able to reload from the DB instead of starting a fresh session.
         const session = await getSessionAsync(sessionId, { protocol, upstreamOrigin, label: clientLabel ?? (anonAffinity ? `prefix-affinity ${anonAffinity.tailHash.slice(0, 8)}` : undefined) });
+        if (clientProvided && !anonAffinity && !countTokens && !responsesCompact && !sideRequestLike && !session.legacyForkChecked && protocol !== null) {
+            try {
+                await maybeAdoptLegacyForkLane({ session, protocol, parsed, upstreamOrigin, log });
+            } catch (err) {
+                log("warn", `[persist] legacy fork-lane check failed for ${sessionId}: ${String(err)} (#8206)`);
+            }
+        }
         memProbe(opts.debug, log, sessionId, "inbound-parsed", bodyBuffer.length);
         // #5490: the first-sight warn above needs no session identity; this one
         // does — recurrence across DISTINCT sessions is what turns "a model I
@@ -3990,6 +3998,16 @@ async function handleRequest(
             }
             if (pendingForward) {
                 forwarded = true;
+                // #8100: hand the inbound body-msgid count to the egress_debug
+                // ids plane. `stampedInboundMsgIds` is the CLIENT's original
+                // `biliMsgIds` body field (read at the top of the handler,
+                // BEFORE any header/harvest stamping) — the prepare lane strips
+                // it from the outbound body, so the relay can never regex it
+                // out of the wire. A header-only client leaves this undefined
+                // and is observed on its header channel instead.
+                if (pendingForward.prepared && stampedInboundMsgIds !== undefined) {
+                    pendingForward.prepared.inboundBodyMsgIdsCount = stampedInboundMsgIds.length;
+                }
                 // #1195: wire clients (omp/pi on the plain proxy path) treat an
                 // upstream overflow 400 as fatal and end the session — the armed
                 // emergency shrink then never gets its "next turn". When forward()
