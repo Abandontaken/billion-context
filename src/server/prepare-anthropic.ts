@@ -301,14 +301,14 @@ export async function prepareAnthropic(
                 const { prefix } = rebuildAppendPrefix(sessionId, env.anchorRid);
                 const pg = wirePinGroups(prefix);
                 if (pg !== null) {
-                    const tailConv = anthropicToCore({ ...parsed, messages: entries });
+                    const tailConv = anthropicToCore({ ...parsed, messages: entries }, { egressPlaneOn: egressPlaneGateOn() });
                     envRecordMsgs = [...prefix, ...restampTailCores(tailConv.msgs, pg.min + pg.size)];
                 }
                 parsed.messages = [...coreToAnthropic(prefix), ...entries];
             }
             log("info", `[${sessionId}] envelope: minimal body spliced (${env.cmd}, ${(parsed.messages as unknown[]).length} wire element(s) from ${env.cmd === "create" ? "entries" : "ledger+tail"})`);
         }
-        const converted = anthropicToCore(parsed);
+        const converted = anthropicToCore(parsed, { egressPlaneOn: egressPlaneGateOn() });
         let msgs = envRecordMsgs !== undefined ? envRecordMsgs : converted.msgs;
         const cacheControls = converted.cacheControls;
         originalMessages = msgs;
@@ -416,8 +416,10 @@ export async function prepareAnthropic(
         let egressArmed = false;
         let egressSwapApplied = false;
         if (egressPlaneGateOn() && !anthropicTitleGen) {
-            egressArmed = egressAuthorityArmed({ pluginMode, sideRequest: anthropicTitleGen })
-                || (pluginMode && session.metadata["egressAuthority"] === true);
+            // Single egress channel: only the PLUGIN lane arms the authority
+            // seam. Anonymous proxy/idless turns are unarmed record-only (the
+            // kernel runs on their bytes, the permissive diff still records).
+            egressArmed = egressAuthorityArmed({ sideRequest: anthropicTitleGen, pluginMode });
             // #7574: resolve runs on EVERY egress-on turn, armed or not — a
             // damaged mirror log must log "turn not recorded" (record-only,
             // write skipped) exactly as it refuses to run on client bytes
